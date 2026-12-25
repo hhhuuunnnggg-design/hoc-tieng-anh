@@ -54,6 +54,106 @@ function parseCsvLine(line: string, delimiter = ','): string[] {
 }
 
 /**
+ * Extracts Google Spreadsheet ID and optional gid from any docs.google.com/spreadsheets URL.
+ */
+export function extractGoogleSheetIds(url: string): { sheetId: string; gid: string | null } | null {
+  const clean = url.trim();
+  const idMatch = clean.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (!idMatch) return null;
+  const gidMatch = clean.match(/[?#&]gid=(\d+)/);
+  return {
+    sheetId: idMatch[1],
+    gid: gidMatch ? gidMatch[1] : null,
+  };
+}
+
+interface GvizTable {
+  cols?: Array<{ label?: string }>;
+  rows?: Array<{ c?: Array<{ v?: unknown; f?: string } | null> }>;
+}
+
+/**
+ * Loads a public Google Sheet directly in the browser via CORS-free JSONP (gviz/tq).
+ * Automatically handles both English-first and Vietnamese-first sheet layouts.
+ */
+export async function fetchGoogleSheetRows(
+  sheetUrl: string,
+  defaultDeck: string,
+  existingWords: VocabWord[],
+): Promise<ParsedImportRow[]> {
+  const ids = extractGoogleSheetIds(sheetUrl);
+  if (!ids) {
+    throw new Error('Link không đúng định dạng Google Sheets (thiếu /spreadsheets/d/...).');
+  }
+
+  const gidParam = ids.gid ? `&gid=${ids.gid}` : '';
+  const cbName = `__lexiSheet_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+  const payload = await new Promise<{ status?: string; table?: GvizTable }>((resolve, reject) => {
+    const win = window as unknown as Record<string, unknown>;
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      delete win[cbName];
+      script.remove();
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        new Error(
+          'Hết thời gian tải Google Sheet. Kiểm tra quyền chia sẻ ("Bất kỳ ai có đường liên kết đều có thể xem").',
+        ),
+      );
+    }, 12000);
+
+    win[cbName] = (data: { status?: string; table?: GvizTable }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      resolve(data);
+    };
+
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      reject(
+        new Error(
+          'Không kết nối được tới Google Sheet. Đảm bảo sheet đang mở công khai ("Bất kỳ ai có liên kết đều có thể xem").',
+        ),
+      );
+    };
+
+    script.src = `https://docs.google.com/spreadsheets/d/${ids.sheetId}/gviz/tq?tqx=responseHandler:${cbName}${gidParam}`;
+    document.head.appendChild(script);
+  });
+
+  if (payload.status !== 'ok' || !payload.table) {
+    throw new Error('Google Sheet không trả về dữ liệu hợp lệ (có thể đang ở chế độ riêng tư).');
+  }
+
+  const colLabels = (payload.table.cols ?? []).map((c) => (c.label ?? '').trim());
+  const rawRows = (payload.table.rows ?? []).map((r) =>
+    (r.c ?? []).map((cell) => {
+      if (!cell || cell.v === null || cell.v === undefined) return '';
+      return String(cell.f ?? cell.v).trim();
+    }),
+  );
+
+  const csvLines = [colLabels, ...rawRows]
+    .filter((row) => row.some((cell) => cell.length > 0))
+    .map((row) => row.map((cell) => escapeCsvCell(cell)).join(','));
+
+  return parseCsvVocab(csvLines.join('\n'), defaultDeck, existingWords);
+}
+
+/**
  * Parses pasted text in Quizlet / Excel / plain note formats:
  *   word - meaning
  *   word : meaning
@@ -133,7 +233,6 @@ export function parsePastedVocab(
       } else if (/^(n|v|adj|adv|noun|verb|phrase|idiom)$/i.test(parts[2])) {
         pos = normalizePos(parts[2]);
       } else {
-        // treat col 3 as phonetic or example
         phonetic = parts[2].length <= 28 ? parts[2] : '';
       }
     }
@@ -176,18 +275,48 @@ export function parseCsvVocab(
     .filter((l) => l.length > 0);
   if (lines.length === 0) return [];
 
-  const firstLine = lines[0];
+  const sampleLine = lines.find((l) => l.includes(',') || l.includes(';') || l.includes('\t')) ?? lines[0];
   const delimiter =
-    (firstLine.match(/;/g)?.length ?? 0) > (firstLine.match(/,/g)?.length ?? 0)
+    (sampleLine.match(/;/g)?.length ?? 0) > (sampleLine.match(/,/g)?.length ?? 0)
       ? ';'
-      : firstLine.includes('\t')
+      : sampleLine.includes('\t')
         ? '\t'
         : ',';
 
-  const headerCells = parseCsvLine(firstLine, delimiter).map((h) => h.toLowerCase());
-  const looksLikeHeader = headerCells.some((h) =>
-    ['word', 'english', 'term', 'vocab', 'từ', 'tu', 'meaning', 'vietnamese', 'nghĩa', 'nghia'].includes(h),
-  );
+  // Scan top 5 lines to detect real header row (handles title rows like "HỌC TỪ VỰNG TIẾNG ANH" above headers)
+  const WORD_HEADERS = ['word', 'english', 'term', 'vocab', 'từ', 'tu', 'từ tiếng anh', 'tiếng anh'];
+  const MEANING_HEADERS = [
+    'meaning',
+    'vietnamese',
+    'definition',
+    'nghĩa',
+    'nghia',
+    'nghĩa tiếng việt',
+    'tiếng việt',
+    'nhập tiếng việt',
+  ];
+  const PHONETIC_HEADERS = ['phonetic', 'ipa', 'pronunciation', 'phiên âm', 'phien am'];
+
+  let headerRowIdx = -1;
+  let headerCells: string[] = [];
+
+  const matchesAny = (cell: string, list: string[]) =>
+    list.some((k) => cell === k || (k.length >= 4 && cell.includes(k)));
+
+  for (let i = 0; i < Math.min(5, lines.length); i++) {
+    const cells = parseCsvLine(lines[i], delimiter).map((h) => h.toLowerCase().trim());
+    const hasKnownHeader = cells.some(
+      (h) =>
+        matchesAny(h, WORD_HEADERS) ||
+        matchesAny(h, MEANING_HEADERS) ||
+        matchesAny(h, PHONETIC_HEADERS),
+    );
+    if (hasKnownHeader) {
+      headerRowIdx = i;
+      headerCells = cells;
+      break;
+    }
+  }
 
   let colWord = 0;
   let colMeaning = 1;
@@ -198,19 +327,25 @@ export function parseCsvVocab(
   let colNote = 6;
   let startIndex = 0;
 
-  if (looksLikeHeader) {
-    startIndex = 1;
-    const findIdx = (names: string[]) => headerCells.findIndex((h) => names.includes(h));
-    const iw = findIdx(['word', 'english', 'term', 'vocab', 'từ', 'tu', 'từ tiếng anh']);
-    const im = findIdx(['meaning', 'vietnamese', 'definition', 'nghĩa', 'nghia', 'nghĩa tiếng việt']);
-    const ip = findIdx(['phonetic', 'ipa', 'pronunciation', 'phiên âm', 'phien am']);
+  if (headerRowIdx >= 0) {
+    startIndex = headerRowIdx + 1;
+    const findIdx = (names: string[]) => headerCells.findIndex((h) => matchesAny(h, names));
+    const iw = findIdx(WORD_HEADERS);
+    const im = findIdx(MEANING_HEADERS);
+    const ip = findIdx(PHONETIC_HEADERS);
     const ipos = findIdx(['pos', 'type', 'part_of_speech', 'loại từ', 'loai tu']);
     const iex = findIdx(['example', 'sentence', 'ví dụ', 'vi du']);
     const ideck = findIdx(['deck', 'topic', 'category', 'bộ từ', 'chủ đề']);
     const inote = findIdx(['note', 'mnemonic', 'tip', 'ghi chú', 'mẹo nhớ']);
 
-    colWord = iw >= 0 ? iw : 0;
-    colMeaning = im >= 0 ? im : 1;
+    if (im >= 0 && (iw < 0 || iw === im)) {
+      // Vietnamese-first Google Sheet (e.g. col B = Nhập tiếng việt, col C = English / #REF!, col D = Phiên âm)
+      colMeaning = im;
+      colWord = im + 1;
+    } else {
+      colWord = iw >= 0 ? iw : 0;
+      colMeaning = im >= 0 ? im : 1;
+    }
     colPhonetic = ip;
     colPos = ipos;
     colExample = iex;
@@ -227,6 +362,7 @@ export function parseCsvVocab(
     const word = (cells[colWord] ?? '').trim();
     const meaning = (cells[colMeaning] ?? '').trim();
     if (!word || !meaning) continue;
+    if (word.startsWith('#') || meaning.startsWith('#')) continue; // Skip spreadsheet error cells like #REF!, #N/A
 
     const key = word.toLowerCase();
     const isDuplicate = existingSet.has(key) || seen.has(key);

@@ -3,10 +3,12 @@ import { getInitialStarterWords } from '../data/starterDecks';
 import { createWordRecord, getTodayDateKey } from './srs';
 
 const KEYS = {
-  WORDS: 'lexirush_words_v1',
-  STATS: 'lexirush_stats_v1',
+  WORDS: 'lexirush_words_v2',
+  STATS: 'lexirush_stats_v2',
   SETTINGS: 'lexirush_settings_v1',
-  INIT: 'lexirush_initialized_v1',
+  INIT: 'lexirush_initialized_v2',
+  LEGACY_WORDS_V1: 'lexirush_words_v1',
+  LEGACY_INIT_V1: 'lexirush_initialized_v1',
 } as const;
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -39,22 +41,24 @@ export function loadWords(): VocabWord[] {
   try {
     const initialized = localStorage.getItem(KEYS.INIT);
     const raw = localStorage.getItem(KEYS.WORDS);
-    if (raw) {
+    if (initialized && raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         return parsed as VocabWord[];
       }
     }
-    if (!initialized) {
-      const now = Date.now();
-      const seeded = getInitialStarterWords().map((item, idx) =>
-        createWordRecord(item, now - idx * 1000),
-      );
-      localStorage.setItem(KEYS.INIT, '1');
-      localStorage.setItem(KEYS.WORDS, JSON.stringify(seeded));
-      return seeded;
-    }
-    return [];
+
+    // Clear old v1 sample dataset so the Google Sheet dataset takes over cleanly
+    localStorage.removeItem(KEYS.LEGACY_WORDS_V1);
+    localStorage.removeItem(KEYS.LEGACY_INIT_V1);
+
+    const now = Date.now();
+    const seeded = getInitialStarterWords().map((item, idx) =>
+      createWordRecord(item, now - idx * 1000),
+    );
+    localStorage.setItem(KEYS.INIT, '1');
+    localStorage.setItem(KEYS.WORDS, JSON.stringify(seeded));
+    return seeded;
   } catch {
     return [];
   }

@@ -5,6 +5,7 @@ import {
   FileSpreadsheet,
   FileText,
   Layers,
+  Link2,
   Loader2,
   PackagePlus,
   Plus,
@@ -23,6 +24,7 @@ import {
 import { STARTER_PACKS } from '../data/starterDecks';
 import {
   downloadTextFile,
+  fetchGoogleSheetRows,
   getSampleCsvTemplate,
   parseCsvVocab,
   parseJsonVocab,
@@ -76,9 +78,11 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
   const wordInputRef = useRef<HTMLInputElement>(null);
 
   // Import state
-  const [importMode, setImportMode] = useState<'paste' | 'file'>('paste');
+  const [importMode, setImportMode] = useState<'paste' | 'file' | 'gsheet'>('paste');
   const [pasteText, setPasteText] = useState('');
-  const [importDeck, setImportDeck] = useState('Import mới');
+  const [sheetUrl, setSheetUrl] = useState('');
+  const [loadingSheet, setLoadingSheet] = useState(false);
+  const [importDeck, setImportDeck] = useState('Google Sheet');
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [fileParsedRows, setFileParsedRows] = useState<ParsedImportRow[]>([]);
   const [uploadedFileName, setUploadedFileName] = useState('');
@@ -178,6 +182,29 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
     }
   };
 
+  const handleFetchGoogleSheet = async () => {
+    if (!sheetUrl.trim()) {
+      setImportError('Hãy dán đường dẫn Google Sheets trước.');
+      return;
+    }
+    setImportError('');
+    setLoadingSheet(true);
+    try {
+      const parsed = await fetchGoogleSheetRows(sheetUrl, importDeck, existingWords);
+      if (parsed.length === 0) {
+        setImportError('Không đọc được dòng từ vựng hợp lệ nào từ Google Sheet này.');
+      } else {
+        onToast(`Đã đọc ${parsed.length} từ từ Google Sheets!`);
+      }
+      setFileParsedRows(parsed);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Lỗi khi tải Google Sheets.');
+      setFileParsedRows([]);
+    } finally {
+      setLoadingSheet(false);
+    }
+  };
+
   const handleConfirmImport = () => {
     if (activeImportRows.length === 0) return;
     const { added, skipped } = onBulkImport(activeImportRows, skipDuplicates);
@@ -207,15 +234,15 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
             Thêm & Import Từ Mới
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Gõ tay nhanh từng từ, dán danh sách từ Quizlet/Excel, hoặc tải file CSV/TXT/JSON
+            Gõ tay nhanh từng từ, dán danh sách, tải file CSV/TXT/JSON hoặc đồng bộ trực tiếp từ Google Sheets
           </p>
         </div>
 
         <div className="inline-flex rounded-2xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-slate-900">
           {[
             { id: 'manual', label: 'Gõ tay', icon: Plus },
-            { id: 'import', label: 'Import CSV / Dán', icon: Upload },
-            { id: 'packs', label: 'Gói từ sẵn', icon: PackagePlus },
+            { id: 'import', label: 'Import / Sheets', icon: Upload },
+            { id: 'packs', label: 'Bộ từ của bạn', icon: PackagePlus },
           ].map((t) => {
             const Icon = t.icon;
             return (
@@ -364,7 +391,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                   list="existing-decks-list"
                   value={deck}
                   onChange={(e) => setDeck(e.target.value)}
-                  placeholder="vd: IELTS, Giao tiếp..."
+                  placeholder="vd: Nhóm 1, Cụm từ..."
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
                 <datalist id="existing-decks-list">
@@ -384,7 +411,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                   type="text"
                   value={example}
                   onChange={(e) => setExample(e.target.value)}
-                  placeholder="vd: Resilient learners turn mistakes into fuel."
+                  placeholder="vd: Daily practice builds proficiency."
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
               </div>
@@ -397,7 +424,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                   type="text"
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
-                  placeholder="vd: re- (lại) + salire (bật nhảy)"
+                  placeholder="vd: ghi chú cách dùng..."
                   className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
               </div>
@@ -454,19 +481,25 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
       {subTab === 'import' && (
         <div className="space-y-5 rounded-3xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/90">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+            <div className="inline-flex flex-wrap rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
               <button
-                onClick={() => setImportMode('paste')}
+                onClick={() => {
+                  setImportMode('paste');
+                  setImportError('');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
                   importMode === 'paste'
                     ? 'bg-white text-indigo-600 shadow-sm dark:bg-slate-900 dark:text-indigo-400'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               >
-                <FileText className="h-3.5 w-3.5" /> Dán văn bản / Quizlet / Excel
+                <FileText className="h-3.5 w-3.5" /> Dán văn bản / Excel
               </button>
               <button
-                onClick={() => setImportMode('file')}
+                onClick={() => {
+                  setImportMode('file');
+                  setImportError('');
+                }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
                   importMode === 'file'
                     ? 'bg-white text-indigo-600 shadow-sm dark:bg-slate-900 dark:text-indigo-400'
@@ -474,6 +507,19 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                 }`}
               >
                 <FileSpreadsheet className="h-3.5 w-3.5" /> Tải file (.CSV, .TXT, .JSON)
+              </button>
+              <button
+                onClick={() => {
+                  setImportMode('gsheet');
+                  setImportError('');
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                  importMode === 'gsheet'
+                    ? 'bg-white text-indigo-600 shadow-sm dark:bg-slate-900 dark:text-indigo-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Link2 className="h-3.5 w-3.5" /> Link Google Sheets
               </button>
             </div>
 
@@ -519,7 +565,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
             </div>
           </div>
 
-          {importMode === 'paste' ? (
+          {importMode === 'paste' && (
             <div>
               <label className="mb-1.5 block text-xs font-bold text-slate-600 dark:text-slate-300">
                 Dán mỗi từ một dòng — hỗ trợ dấu <code className="text-indigo-500">-</code>,{' '}
@@ -530,11 +576,13 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                 rows={7}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder={`serendipity - sự tình cờ may mắn\nephemereal : phù du, ngắn ngủi\nresilient (adj) /rɪˈzɪl.jənt/ - kiên cường\nbottleneck | điểm nghẽn | /ˈbɒt.əl.nek/ | Slow I/O is our main bottleneck.`}
+                placeholder={`serendipity - sự tình cờ may mắn\nephemeral : phù du, ngắn ngủi\nresilient (adj) /rɪˈzɪl.jənt/ - kiên cường`}
                 className="w-full rounded-2xl border border-slate-300 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
-          ) : (
+          )}
+
+          {importMode === 'file' && (
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -558,10 +606,46 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                   : 'Kéo thả file .CSV / .TXT / .JSON vào đây hoặc bấm để chọn'}
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Hỗ trợ bảng CSV (word, meaning, phonetic, pos, example, deck, note) hoặc file JSON sao lưu
+                Hỗ trợ bảng CSV (kể cả file tải từ Google Sheets cột Việt-Anh) hoặc file JSON sao lưu
               </p>
               {importError && (
                 <p className="mt-2 text-xs font-bold text-rose-500">{importError}</p>
+              )}
+            </div>
+          )}
+
+          {importMode === 'gsheet' && (
+            <div className="space-y-3 rounded-2xl border border-indigo-400/40 bg-indigo-500/5 p-5">
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                Dán link Google Sheets công khai (hỗ trợ cả cột Việt–Anh hoặc Anh–Việt):
+              </label>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="url"
+                  value={sheetUrl}
+                  onChange={(e) => setSheetUrl(e.target.value)}
+                  placeholder="https://docs.google.com/spreadsheets/d/.../edit?gid=..."
+                  className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleFetchGoogleSheet}
+                  disabled={loadingSheet || !sheetUrl.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {loadingSheet ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Link2 className="h-4 w-4" />
+                  )}
+                  Tải từ Sheet
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Mẹo: Khi bạn thêm từ mới vào Google Sheet, chỉ cần dán lại link vào đây — web sẽ tự bỏ qua từ đã có và chỉ nạp thêm từ mới!
+              </p>
+              {importError && (
+                <p className="text-xs font-bold text-rose-500">{importError}</p>
               )}
             </div>
           )}
@@ -602,7 +686,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {activeImportRows.slice(0, 60).map((row, i) => (
+                    {activeImportRows.slice(0, 80).map((row, i) => (
                       <tr key={`${row.word}-${i}`} className={row.isDuplicate ? 'opacity-55' : ''}>
                         <td className="px-3 py-2 font-bold text-slate-900 dark:text-white">
                           {row.word}
@@ -675,9 +759,11 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                         {w.word}
                       </span>
                     ))}
-                    <span className="px-1 text-[11px] text-slate-400">
-                      +{pack.words.length - 6} từ nữa
-                    </span>
+                    {pack.words.length > 6 && (
+                      <span className="px-1 text-[11px] text-slate-400">
+                        +{pack.words.length - 6} từ nữa
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -685,7 +771,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                   disabled={allAdded}
                   onClick={() => {
                     const { added } = onBulkImport(pack.words, true);
-                    onToast(`Đã nạp ${added} từ từ gói "${pack.name}"!`);
+                    onToast(`Đã nạp ${added} từ từ "${pack.name}"!`);
                   }}
                   className={`mt-5 w-full rounded-xl py-2.5 text-xs font-extrabold transition ${
                     allAdded
@@ -695,7 +781,7 @@ export const AddAndImportView: React.FC<AddAndImportViewProps> = ({
                 >
                   {allAdded
                     ? '✓ Đã có đầy đủ trong kho của bạn'
-                    : `Nạp thêm ${missingWords.length} từ mới vào kho`}
+                    : `Nạp thêm ${missingWords.length} từ vào kho`}
                 </button>
               </div>
             );
